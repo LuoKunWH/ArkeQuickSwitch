@@ -229,12 +229,15 @@ impl Settings {
     }
 
     fn load() -> Settings {
-        let mut s = Settings::default();
         let path = Settings::path();
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => return s,
-        };
+        match fs::read_to_string(&path) {
+            Ok(t) => Settings::parse(&t),
+            Err(_) => Settings::default(),
+        }
+    }
+
+    fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -247,7 +250,7 @@ impl Settings {
                 "autopanel" => s.auto_panel = parse_bool(val, s.auto_panel),
                 "panelwidth" => s.panel_width = parse_i32(val, s.panel_width),
                 "panelheight" => s.panel_height = parse_i32(val, s.panel_height),
-                "arkexe" => s.arke_exe = val.to_string(),
+                "arkeexe" | "arkexe" => s.arke_exe = val.to_string(),
                 "terminalcommand" => s.terminal_command = val.to_string(),
                 "fontname" => s.font_name = val.to_string(),
                 "fontsize" => s.font_size = parse_i32(val, s.font_size),
@@ -1635,8 +1638,7 @@ unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) 
     app().last_rect = r;
 }
 
-unsafe fn show_panel_for_dialog(dialog: HWND) {
-    let snap = get_state(false);
+unsafe fn show_panel_for_dialog_with_snapshot(dialog: HWND, snap: Snapshot) {
     log(&format!(
         "show_panel_for_dialog folders={} panel=0x{:X}",
         snap.panes.iter().filter(|p| p.is_folder()).count(),
@@ -1647,6 +1649,11 @@ unsafe fn show_panel_for_dialog(dialog: HWND) {
     update_snapshot(st, snap);
     let (w, h) = (st.settings.panel_width, st.settings.panel_height);
     position_and_show(st.panel, dialog, w, h);
+}
+
+unsafe fn show_panel_for_dialog(dialog: HWND) {
+    let snap = get_state(true);
+    show_panel_for_dialog_with_snapshot(dialog, snap);
 }
 
 unsafe fn show_standalone() {
@@ -1807,9 +1814,7 @@ unsafe fn terminal_selected() {
 }
 
 unsafe fn refresh_panel() {
-    let watched = app().watched;
-    let allow = !is_file_dialog(watched);
-    let snap = get_state(allow);
+    let snap = get_state(true);
     let st = app();
     update_snapshot(st, snap);
 }
@@ -1947,14 +1952,14 @@ unsafe fn activate_dialog(dialog: HWND) {
     if !auto {
         return;
     }
-    let snap = get_state(false);
+    let snap = get_state(arke_process_running());
     log(&format!(
         "activate_dialog snap_folders={} windows={}",
         snap.panes.iter().filter(|p| p.is_folder()).count(),
         snap.windows
     ));
     if snap.has_folders() {
-        show_panel_for_dialog(dialog);
+        show_panel_for_dialog_with_snapshot(dialog, snap);
     } else {
         hide_panel();
     }
@@ -2055,10 +2060,20 @@ unsafe fn on_timer() {
     app().refresh_ticks += 1;
     if app().refresh_ticks >= 3 {
         app().refresh_ticks = 0;
-        let allow = !is_file_dialog(watched);
-        let snap = get_state(allow);
-        let st = app();
-        update_snapshot(st, snap);
+        if is_file_dialog(watched) {
+            if let Some(json) = ask_copy_data() {
+                let snap = parse_state(&json);
+                let st = app();
+                update_snapshot(st, snap);
+            } else if !arke_process_running() {
+                let st = app();
+                update_snapshot(st, Snapshot::default());
+            }
+        } else {
+            let snap = get_state(arke_process_running());
+            let st = app();
+            update_snapshot(st, snap);
+        }
     }
 }
 
@@ -3104,5 +3119,17 @@ mod tests {
         assert_eq!(preferred_app_mode(ThemeMode::Auto), 1); // AllowDark
         assert_eq!(preferred_app_mode(ThemeMode::Dark), 2); // ForceDark
         assert_eq!(preferred_app_mode(ThemeMode::Light), 3); // ForceLight
+    }
+
+    #[test]
+    fn settings_parse_supports_arke_exe_and_legacy_typo() {
+        let s = Settings::parse("ArkeExe=C:\\Programs\\Arke\\arke.exe\r\n");
+        assert_eq!(s.arke_exe, r"C:\Programs\Arke\arke.exe");
+
+        let legacy = Settings::parse("ArkExe=C:\\Legacy\\arke.exe\n");
+        assert_eq!(legacy.arke_exe, r"C:\Legacy\arke.exe");
+
+        let both = Settings::parse("ArkExe=C:\\Legacy\\arke.exe\nArkeExe=C:\\New\\arke.exe\n");
+        assert_eq!(both.arke_exe, r"C:\New\arke.exe");
     }
 }
