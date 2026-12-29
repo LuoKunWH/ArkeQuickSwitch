@@ -967,6 +967,7 @@ struct AppState {
     btn_font: HWND,
     reply: HWND,
     watched: HWND,
+    dismissed_dialog: HWND,
     pending: HWND,
     pending_ticks: u32,
     refresh_ticks: u32,
@@ -1009,6 +1010,7 @@ impl AppState {
             btn_font: HWND(null_mut()),
             reply: HWND(null_mut()),
             watched: HWND(null_mut()),
+            dismissed_dialog: HWND(null_mut()),
             pending: HWND(null_mut()),
             pending_ticks: 0,
             refresh_ticks: 0,
@@ -1586,6 +1588,21 @@ unsafe fn hide_panel() {
     }
 }
 
+/// Hide the panel on an explicit user close/toggle action and remember the
+/// currently watched file dialog so returning foreground focus to that dialog
+/// does not immediately auto-show the panel again.
+unsafe fn dismiss_panel() {
+    let watched = app().watched;
+    if !watched.0.is_null() {
+        app().dismissed_dialog = watched;
+    }
+    hide_panel();
+}
+
+fn should_auto_show_panel(auto_panel: bool, dialog: HWND, dismissed_dialog: HWND) -> bool {
+    auto_panel && (dismissed_dialog.0.is_null() || dismissed_dialog != dialog)
+}
+
 unsafe fn position_and_show(panel: HWND, dialog: HWND, width: i32, height: i32) {
     log(&format!(
         "position_and_show panel=0x{:X} dialog=0x{:X}",
@@ -1646,6 +1663,7 @@ unsafe fn show_panel_for_dialog_with_snapshot(dialog: HWND, snap: Snapshot) {
     ));
     let st = app();
     st.watched = dialog;
+    st.dismissed_dialog = HWND(null_mut());
     update_snapshot(st, snap);
     let (w, h) = (st.settings.panel_width, st.settings.panel_height);
     position_and_show(st.panel, dialog, w, h);
@@ -1864,7 +1882,7 @@ unsafe fn show_panel() {
 unsafe fn toggle_panel() {
     let panel = app().panel;
     if IsWindowVisible(panel).as_bool() {
-        hide_panel();
+        dismiss_panel();
     } else {
         show_panel();
     }
@@ -1940,16 +1958,19 @@ unsafe fn unregister_hotkeys() {
 }
 
 unsafe fn activate_dialog(dialog: HWND) {
-    let auto = {
+    let (auto, dismissed) = {
         let st = app();
         st.watched = dialog;
+        if st.dismissed_dialog != dialog {
+            st.dismissed_dialog = HWND(null_mut());
+        }
         st.pending = HWND(null_mut());
         st.pending_ticks = 0;
-        st.auto_panel
+        (st.auto_panel, st.dismissed_dialog)
     };
     register_hotkeys();
     log(&format!("file dialog 0x{:X}", dialog.0 as usize));
-    if !auto {
+    if !should_auto_show_panel(auto, dialog, dismissed) {
         return;
     }
     let snap = get_state(arke_process_running());
@@ -1969,6 +1990,7 @@ unsafe fn clear_dialog() {
     {
         let st = app();
         st.watched = HWND(null_mut());
+        st.dismissed_dialog = HWND(null_mut());
         st.pending = HWND(null_mut());
         st.pending_ticks = 0;
     }
@@ -2002,7 +2024,7 @@ unsafe fn on_command(wparam: usize) {
         ID_JUMP => jump_selected(),
         ID_TERMINAL => terminal_selected(),
         ID_REFRESH => refresh_panel(),
-        ID_CLOSE => hide_panel(),
+        ID_CLOSE => dismiss_panel(),
         ID_FONT => choose_font(),
         _ => {}
     }
@@ -2694,7 +2716,7 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            hide_panel();
+            dismiss_panel();
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -3131,5 +3153,18 @@ mod tests {
 
         let both = Settings::parse("ArkExe=C:\\Legacy\\arke.exe\nArkeExe=C:\\New\\arke.exe\n");
         assert_eq!(both.arke_exe, r"C:\New\arke.exe");
+    }
+
+    #[test]
+    fn should_auto_show_panel_respects_dismissed_dialog() {
+        let dlg1 = HWND(0x1001 as *mut c_void);
+        let dlg2 = HWND(0x1002 as *mut c_void);
+        let none = HWND(null_mut());
+
+        assert!(should_auto_show_panel(true, dlg1, none));
+        assert!(!should_auto_show_panel(true, dlg1, dlg1));
+        assert!(should_auto_show_panel(true, dlg2, dlg1));
+        assert!(!should_auto_show_panel(false, dlg1, none));
+        assert!(!should_auto_show_panel(false, dlg2, dlg1));
     }
 }
